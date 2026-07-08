@@ -1,0 +1,1494 @@
+"""Persistance JSON de l'état complet de la flotte.
+
+Le JSON produit contient, pour chaque véhicule, un champ discriminant
+``type`` qui permet de reconstruire dynamiquement la bonne sous-classe
+(Voiture, Utilitaire, Moto) lors du rechargement -- indispensable pour
+restaurer correctement le polymorphisme.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any, Dict
+
+from src.enums import StatutVehicule, TypeVehicule
+from src.exceptions import PersistanceError
+from src.models.entretien import Entretien
+from src.models.flotte import Flotte
+from src.models.moto import Moto
+from src.models.utilitaire import Utilitaire
+from src.models.vehicule import VehiculeBase
+from src.models.voiture import Voiture
+
+logger = logging.getLogger(__name__)
+
+_FABRIQUES = {
+    TypeVehicule.VOITURE.value: lambda d: Voiture(
+        immatriculation=d["immatriculation"],
+        marque=d["marque"],
+        modele=d["modele"],
+        nb_places=d["nb_places"],
+        type_carburant=d["type_carburant"],
+        climatisation=d["climatisation"],
+        kilometrage=d["kilometrage"],
+        statut=StatutVehicule(d["statut"]),
+    ),
+    TypeVehicule.UTILITAIRE.value: lambda d: Utilitaire(
+        immatriculation=d["immatriculation"],
+        marque=d["marque"],
+        modele=d["modele"],
+        charge_utile_kg=d["charge_utile_kg"],
+        volume_m3=d["volume_m3"],
+        hayon_elevateur=d["hayon_elevateur"],
+        kilometrage=d["kilometrage"],
+        statut=StatutVehicule(d["statut"]),
+    ),
+    TypeVehicule.MOTO.value: lambda d: Moto(
+        immatriculation=d["immatriculation"],
+        marque=d["marque"],
+        modele=d["modele"],
+        cylindree_cm3=d["cylindree_cm3"],
+        necessite_permis_a=d["necessite_permis_a"],
+        kilometrage=d["kilometrage"],
+        statut=StatutVehicule(d["statut"]),
+    ),
+}
+
+
+def _vehicule_depuis_dict(data: Dict[str, Any]) -> VehiculeBase:
+    type_vehicule = data.get("type")
+    fabrique = _FABRIQUES.get(type_vehicule)
+    if fabrique is None:
+        raise PersistanceError(f"Type de véhicule inconnu dans le JSON: {type_vehicule!r}")
+    vehicule = fabrique(data)
+    for entretien_dict in data.get("historique_entretiens", []):
+        vehicule.ajouter_entretien(Entretien.from_dict(entretien_dict))
+    return vehicule
+
+
+def exporter_flotte_json(flotte: Flotte, chemin: str) -> None:
+    """Exporte l'état complet de la flotte (véhicules + entretiens) en JSON.
+
+    Raises:
+        PersistanceError: si l'écriture du fichier échoue.
+    """
+    donnees = {
+        "nom_flotte": flotte.nom,
+        "vehicules": [v.to_dict() for v in flotte],
+    }
+    chemin_path = Path(chemin)
+    try:
+        chemin_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(chemin_path, "w", encoding="utf-8") as fichier:
+            json.dump(donnees, fichier, ensure_ascii=False, indent=2)
+    except OSError as exc:
+        raise PersistanceError(f"Échec de l'export JSON vers {chemin!r}: {exc}") from exc
+
+    logger.info("Flotte exportée en JSON: %s (%d véhicules)", chemin, len(flotte))
+
+
+def importer_flotte_json(chemin: str) -> Flotte:
+    """Recharge une flotte complète depuis un fichier JSON exporté par
+    ``exporter_flotte_json``.
+
+    Raises:
+        PersistanceError: si le fichier est illisible, absent ou mal formé.
+    """
+    chemin_path = Path(chemin)
+    try:
+        with open(chemin_path, "r", encoding="utf-8") as fichier:
+            donnees = json.load(fichier)
+    except OSError as exc:
+        raise PersistanceError(f"Impossible de lire le fichier JSON {chemin!r}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise PersistanceError(f"JSON invalide dans {chemin!r}: {exc}") from exc
+
+    try:
+        flotte = Flotte(donnees["nom_flotte"])
+        for vehicule_dict in donnees.get("vehicules", []):
+            flotte.ajouter_vehicule(_vehicule_depuis_dict(vehicule_dict))
+    except KeyError as exc:
+        raise PersistanceError(f"Champ manquant dans le JSON {chemin!r}: {exc}") from exc
+
+    logger.info("Flotte importée depuis JSON: %s (%d véhicules)", chemin, len(flotte))
+    return flotte
+
+"""Persistance SQLite : schéma relationnel et requêtes métier.
+
+Deux tables liées par une clé étrangère :
+    - ``vehicules``  (clé primaire : immatriculation)
+    - ``locations``  (clé étrangère : immatriculation -> vehicules)
+
+Toutes les connexions sont ouvertes via ``with sqlite3.connect(...)`` pour
+garantir leur fermeture même en cas d'erreur (aucune fuite de ressource).
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from pathlib import Path
+from typing import Any, List, Tuple
+
+from src.exceptions import PersistanceError
+from src.models.flotte import Flotte
+from src.models.location import Location
+
+logger = logging.getLogger(__name__)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vehicules (
+    immatriculation TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    marque TEXT NOT NULL,
+    modele TEXT NOT NULL,
+    kilometrage INTEGER NOT NULL,
+    statut TEXT NOT NULL,
+    tarif_jour REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS locations (
+    id_location TEXT PRIMARY KEY,
+    immatriculation TEXT NOT NULL,
+    id_client TEXT NOT NULL,
+    categorie_client TEXT NOT NULL,
+    date_debut TEXT NOT NULL,
+    date_fin_prevue TEXT NOT NULL,
+    date_retour TEXT,
+    statut TEXT NOT NULL,
+    montant_total REAL,
+    penalite REAL,
+    FOREIGN KEY (immatriculation) REFERENCES vehicules (immatriculation)
+);
+"""
+
+
+class DBManager:
+    """Encapsule l'accès à la base SQLite du projet.
+
+    Attributes:
+        chemin_db: Chemin du fichier de base de données SQLite.
+    """
+
+    def __init__(self, chemin_db: str) -> None:
+        self._chemin_db = chemin_db
+        Path(chemin_db).parent.mkdir(parents=True, exist_ok=True)
+
+    def creer_schema(self) -> None:
+        """Crée les tables ``vehicules`` et ``locations`` si elles n'existent pas."""
+        try:
+            with sqlite3.connect(self._chemin_db) as connexion:
+                connexion.execute("PRAGMA foreign_keys = ON;")
+                connexion.executescript(_SCHEMA)
+                connexion.commit()
+        except sqlite3.Error as exc:
+            raise PersistanceError(f"Échec de la création du schéma SQLite: {exc}") from exc
+        logger.info("Schéma SQLite prêt: %s", self._chemin_db)
+
+    def synchroniser_flotte(self, flotte: Flotte) -> None:
+        """Insère/actualise tous les véhicules d'une ``Flotte`` dans la table
+        ``vehicules`` (upsert)."""
+        try:
+            with sqlite3.connect(self._chemin_db) as connexion:
+                connexion.execute("PRAGMA foreign_keys = ON;")
+                for vehicule in flotte:
+                    connexion.execute(
+                        """
+                        INSERT INTO vehicules
+                            (immatriculation, type, marque, modele,
+                             kilometrage, statut, tarif_jour)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(immatriculation) DO UPDATE SET
+                            kilometrage = excluded.kilometrage,
+                            statut = excluded.statut,
+                            tarif_jour = excluded.tarif_jour
+                        """,
+                        (
+                            vehicule.immatriculation,
+                            vehicule.__class__.__name__,
+                            vehicule.marque,
+                            vehicule.modele,
+                            vehicule.kilometrage,
+                            vehicule.statut.value,
+                            vehicule.calculer_tarif_jour(),
+                        ),
+                    )
+                connexion.commit()
+        except sqlite3.Error as exc:
+            raise PersistanceError(f"Échec de la synchronisation des véhicules: {exc}") from exc
+        logger.info("Flotte synchronisée avec SQLite (%d véhicules)", len(flotte))
+
+    def synchroniser_location(self, location: Location) -> None:
+        """Insère/actualise une ``Location`` dans la table ``locations`` (upsert)."""
+        try:
+            with sqlite3.connect(self._chemin_db) as connexion:
+                connexion.execute("PRAGMA foreign_keys = ON;")
+                connexion.execute(
+                    """
+                    INSERT INTO locations
+                        (id_location, immatriculation, id_client, categorie_client,
+                         date_debut, date_fin_prevue, date_retour, statut,
+                         montant_total, penalite)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id_location) DO UPDATE SET
+                        date_retour = excluded.date_retour,
+                        statut = excluded.statut,
+                        montant_total = excluded.montant_total,
+                        penalite = excluded.penalite
+                    """,
+                    (
+                        location.id_location,
+                        location.vehicule.immatriculation,
+                        location.client.id_client,
+                        location.client.categorie.value,
+                        location.date_debut_prevue.isoformat(),
+                        location.date_fin_prevue.isoformat(),
+                        (
+                            location.date_retour_reel.isoformat()
+                            if location.date_retour_reel
+                            else None
+                        ),
+                        location.statut.value,
+                        location.montant_total,
+                        location.penalite,
+                    ),
+                )
+                connexion.commit()
+        except sqlite3.Error as exc:
+            raise PersistanceError(f"Échec de la synchronisation de la location: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Requêtes métier (>= 4, toutes non triviales)
+    # ------------------------------------------------------------------
+    def vehicules_disponibles_a_date(self, date_iso: str) -> List[Tuple[Any, ...]]:
+        """Véhicules dont le statut est 'disponible' et qui n'ont aucune
+        location active chevauchant la date donnée."""
+        requete = """
+            SELECT v.immatriculation, v.type, v.marque, v.modele
+            FROM vehicules v
+            WHERE v.statut = 'disponible'
+              AND v.immatriculation NOT IN (
+                  SELECT l.immatriculation FROM locations l
+                  WHERE l.statut IN ('reservee', 'en_cours')
+                    AND l.date_debut <= ? AND l.date_fin_prevue >= ?
+              )
+            ORDER BY v.type, v.immatriculation;
+        """
+        return self._executer(requete, (date_iso, date_iso))
+
+    def chiffre_affaires_par_categorie_vehicule(self) -> List[Tuple[Any, ...]]:
+        """Chiffre d'affaires total (locations clôturées) par type de véhicule."""
+        requete = """
+            SELECT v.type, ROUND(SUM(l.montant_total + COALESCE(l.penalite, 0)), 2) AS ca
+            FROM locations l
+            JOIN vehicules v ON v.immatriculation = l.immatriculation
+            WHERE l.statut = 'cloturee'
+            GROUP BY v.type
+            ORDER BY ca DESC;
+        """
+        return self._executer(requete)
+
+    def vehicules_les_plus_loues(self, limite: int = 5) -> List[Tuple[Any, ...]]:
+        """Classement des véhicules par nombre de locations (tous statuts confondus)."""
+        requete = """
+            SELECT v.immatriculation, v.marque, v.modele, COUNT(l.id_location) AS nb_locations
+            FROM vehicules v
+            JOIN locations l ON l.immatriculation = v.immatriculation
+            GROUP BY v.immatriculation
+            ORDER BY nb_locations DESC
+            LIMIT ?;
+        """
+        return self._executer(requete, (limite,))
+
+    def duree_moyenne_location_par_categorie_client(self) -> List[Tuple[Any, ...]]:
+        """Durée moyenne (en jours) des locations clôturées, par catégorie de client."""
+        requete = """
+            SELECT categorie_client,
+                   ROUND(AVG(julianday(date_retour) - julianday(date_debut)), 1) AS duree_moyenne
+            FROM locations
+            WHERE statut = 'cloturee' AND date_retour IS NOT NULL
+            GROUP BY categorie_client
+            ORDER BY duree_moyenne DESC;
+        """
+        return self._executer(requete)
+
+    def _executer(self, requete: str, parametres: Tuple[Any, ...] = ()) -> List[Tuple[Any, ...]]:
+        try:
+            with sqlite3.connect(self._chemin_db) as connexion:
+                curseur = connexion.execute(requete, parametres)
+                return curseur.fetchall()
+        except sqlite3.Error as exc:
+            raise PersistanceError(f"Échec de la requête SQL: {exc}") from exc
+
+"""Export CSV des contrats de location."""
+
+from __future__ import annotations
+
+import csv
+import logging
+from pathlib import Path
+from typing import Iterable, Optional
+
+from src.enums import StatutLocation
+from src.exceptions import PersistanceError
+from src.models.location import Location
+
+logger = logging.getLogger(__name__)
+
+_CHAMPS = [
+    "id_location",
+    "immatriculation",
+    "id_client",
+    "client",
+    "date_debut_prevue",
+    "date_fin_prevue",
+    "date_retour_reel",
+    "statut",
+    "montant_total",
+    "penalite",
+]
+
+
+def exporter_locations_csv(
+    locations: Iterable[Location],
+    chemin: str,
+    statut_filtre: Optional[StatutLocation] = None,
+) -> int:
+    """Exporte les contrats de location en CSV.
+
+    Args:
+        locations: Itérable de ``Location`` à exporter.
+        chemin: Chemin du fichier CSV de destination.
+        statut_filtre: Si fourni, seules les locations ayant ce statut sont
+            exportées (ex : uniquement les locations ``CLOTUREE``).
+
+    Returns:
+        Le nombre de lignes effectivement écrites.
+
+    Raises:
+        PersistanceError: si l'écriture du fichier échoue.
+    """
+    lignes = [
+        loc.to_dict() for loc in locations if statut_filtre is None or loc.statut == statut_filtre
+    ]
+
+    chemin_path = Path(chemin)
+    try:
+        chemin_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(chemin_path, "w", newline="", encoding="utf-8") as fichier:
+            writer = csv.DictWriter(fichier, fieldnames=_CHAMPS)
+            writer.writeheader()
+            writer.writerows(lignes)
+    except OSError as exc:
+        raise PersistanceError(f"Échec de l'export CSV vers {chemin!r}: {exc}") from exc
+
+    logger.info("Locations exportées en CSV: %s (%d lignes)", chemin, len(lignes))
+    return len(lignes)
+
+
+"""Hiérarchie d'exceptions métier du projet.
+
+Toutes les erreurs propres au domaine héritent de ``FlotteError`` afin de
+pouvoir être interceptées collectivement (``except FlotteError``) tout en
+restant distinguables individuellement pour un traitement fin. Aucun code
+du projet ne doit utiliser ``except:`` nu ni intercepter ``Exception`` de
+façon générique pour masquer une erreur.
+"""
+
+
+class FlotteError(Exception):
+    """Exception racine pour toutes les erreurs du domaine "flotte"."""
+
+
+class DonneesInvalidesError(FlotteError):
+    """Levée lorsqu'une donnée fournie (utilisateur ou appelant) est invalide.
+
+    Exemples : immatriculation vide, kilométrage négatif, dates incohérentes.
+    """
+
+
+class VehiculeIndisponibleError(FlotteError):
+    """Levée lorsqu'on tente de réserver/louer un véhicule non disponible."""
+
+
+class VehiculeInexistantError(FlotteError):
+    """Levée lorsqu'un véhicule référencé (immatriculation) n'existe pas."""
+
+
+class LocationInexistanteError(FlotteError):
+    """Levée lorsqu'une location référencée (id_location) n'existe pas."""
+
+
+class LocationEtatInvalideError(FlotteError):
+    """Levée lorsqu'une opération est demandée sur une location dans un état
+    incompatible (ex : clôturer une location déjà clôturée)."""
+
+
+class PersistanceError(FlotteError):
+    """Levée en cas d'erreur lors de la lecture/écriture des données
+    (fichier JSON/CSV illisible, connexion base de données en échec, etc.)."""
+
+"""Couche service : logique métier de la gestion de flotte en location.
+
+Cette couche orchestre les modèles (``Flotte``, ``VehiculeBase``,
+``Client``, ``Location``, ``Entretien``) sans jamais faire d'accès
+fichier/BD ni d'affichage direct : elle assure la séparation des
+responsabilités (métier / persistance / affichage) exigée par le cahier
+des charges.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+from typing import Dict, List, Optional
+
+from src.enums import StatutVehicule, TypeEntretien
+from src.exceptions import LocationInexistanteError, VehiculeIndisponibleError
+from src.models.client import Client
+from src.models.entretien import Entretien
+from src.models.flotte import Flotte
+from src.models.location import Location
+
+logger = logging.getLogger(__name__)
+
+
+class LocationService:
+    """Orchestre le cycle de vie des locations et des entretiens.
+
+    Attributes:
+        flotte: La ``Flotte`` de véhicules gérée par ce service.
+    """
+
+    def __init__(self, flotte: Flotte) -> None:
+        self._flotte = flotte
+        self._clients: Dict[str, Client] = {}
+        self._locations: Dict[str, Location] = {}
+        self._compteur_location = 0
+        self._compteur_entretien = 0
+
+    @property
+    def flotte(self) -> Flotte:
+        return self._flotte
+
+    @property
+    def locations(self) -> List[Location]:
+        return list(self._locations.values())
+
+    # ------------------------------------------------------------------
+    # Clients
+    # ------------------------------------------------------------------
+    def enregistrer_client(self, client: Client) -> None:
+        self._clients[client.id_client] = client
+        logger.info("Client enregistré: %s (%s)", client.nom_complet, client.id_client)
+
+    def obtenir_client(self, id_client: str) -> Client:
+        try:
+            return self._clients[id_client]
+        except KeyError as exc:
+            raise LocationInexistanteError(f"Client {id_client!r} introuvable.") from exc
+
+    # ------------------------------------------------------------------
+    # Cycle complet d'une location : réservation -> départ -> retour
+    # ------------------------------------------------------------------
+    def reserver_vehicule(
+        self,
+        immatriculation: str,
+        id_client: str,
+        date_debut: date,
+        date_fin: date,
+    ) -> Location:
+        """Réserve un véhicule disponible pour un client sur une période donnée."""
+        vehicule = self._flotte.obtenir_vehicule(immatriculation)
+        client = self.obtenir_client(id_client)
+
+        if vehicule.statut != StatutVehicule.DISPONIBLE:
+            raise VehiculeIndisponibleError(
+                f"Le véhicule {immatriculation!r} n'est pas disponible "
+                f"(statut actuel: {vehicule.statut.value!r})."
+            )
+
+        self._compteur_location += 1
+        id_location = f"LOC-{self._compteur_location:04d}"
+        location = Location(id_location, vehicule, client, date_debut, date_fin)
+        self._locations[id_location] = location
+
+        # Le véhicule est immédiatement marqué LOUE pour empêcher toute
+        # double réservation (l'énumération StatutVehicule ne prévoit pas
+        # d'état "réservé" distinct : voir README pour la justification).
+        vehicule.statut = StatutVehicule.LOUE
+
+        logger.info("Réservation créée: %s", id_location)
+        return location
+
+    def demarrer_location(self, id_location: str, kilometrage_depart: int) -> Location:
+        location = self._obtenir_location(id_location)
+        location.demarrer(kilometrage_depart)
+        return location
+
+    def cloturer_location(
+        self,
+        id_location: str,
+        kilometrage_retour: int,
+        date_retour_reel: Optional[date] = None,
+    ) -> float:
+        """Clôture une location, libère le véhicule et retourne le montant total dû."""
+        location = self._obtenir_location(id_location)
+        montant_du = location.cloturer(kilometrage_retour, date_retour_reel)
+        location.vehicule.statut = StatutVehicule.DISPONIBLE
+        return montant_du
+
+    def annuler_location(self, id_location: str) -> None:
+        location = self._obtenir_location(id_location)
+        location.annuler()
+        location.vehicule.statut = StatutVehicule.DISPONIBLE
+
+    def _obtenir_location(self, id_location: str) -> Location:
+        try:
+            return self._locations[id_location]
+        except KeyError as exc:
+            raise LocationInexistanteError(f"Location {id_location!r} introuvable.") from exc
+
+    # ------------------------------------------------------------------
+    # Entretien
+    # ------------------------------------------------------------------
+    def enregistrer_entretien(
+        self,
+        immatriculation: str,
+        type_entretien: TypeEntretien,
+        cout: float,
+        description: str = "",
+        date_entretien: Optional[date] = None,
+    ) -> Entretien:
+        """Enregistre un entretien pour un véhicule et le remet en service."""
+        vehicule = self._flotte.obtenir_vehicule(immatriculation)
+        vehicule.statut = StatutVehicule.EN_MAINTENANCE
+
+        self._compteur_entretien += 1
+        entretien = Entretien(
+            id_entretien=f"ENT-{self._compteur_entretien:04d}",
+            type_entretien=type_entretien,
+            date_entretien=date_entretien or date.today(),
+            kilometrage=vehicule.kilometrage,
+            cout=cout,
+            description=description,
+        )
+        vehicule.ajouter_entretien(entretien)
+        vehicule.statut = StatutVehicule.DISPONIBLE
+        return entretien
+
+    def detecter_vehicules_a_entretenir(self) -> List:
+        """Retourne les véhicules dont le seuil d'entretien est dépassé."""
+        return self._flotte.vehicules_necessitant_entretien()
+
+    # ------------------------------------------------------------------
+    # Rapports
+    # ------------------------------------------------------------------
+    def rapport_disponibilite(self, a_date: date) -> Dict[str, List[str]]:
+        """Sépare les véhicules de la flotte en 'disponibles' et
+        'indisponibles' (loués/en maintenance/hors service) à une date donnée."""
+        disponibles: List[str] = []
+        indisponibles: List[str] = []
+        for vehicule in self._flotte:
+            occupe = any(
+                loc.vehicule.immatriculation == vehicule.immatriculation
+                and loc.chevauche(a_date, a_date)
+                for loc in self._locations.values()
+            )
+            if vehicule.statut == StatutVehicule.DISPONIBLE and not occupe:
+                disponibles.append(vehicule.immatriculation)
+            else:
+                indisponibles.append(vehicule.immatriculation)
+        return {"disponibles": disponibles, "indisponibles": indisponibles}
+
+
+"""Classe abstraite ``VehiculeBase``.
+
+Impose le contrat commun à tous les véhicules de la flotte (Voiture,
+Utilitaire, Moto) via deux méthodes abstraites : ``calculer_tarif_jour`` et
+``necessite_entretien``.
+
+Relation de composition : chaque véhicule crée et possède son propre
+historique d'``Entretien`` (liste privée ``_historique_entretiens``). Le
+cycle de vie des entretiens est entièrement lié à celui du véhicule : ils
+ne peuvent être créés que via ``ajouter_entretien`` et disparaissent avec
+le véhicule.
+"""
+
+from __future__ import annotations
+
+import logging
+from abc import ABC, abstractmethod
+from typing import Any, Dict, List, Tuple
+
+from src.enums import StatutVehicule
+from src.exceptions import DonneesInvalidesError
+from src.models.entretien import Entretien
+
+logger = logging.getLogger(__name__)
+
+
+class VehiculeBase(ABC):
+    """Représente un véhicule générique de la flotte.
+
+    Attributes:
+        immatriculation: Identifiant unique du véhicule (clé métier).
+        marque: Marque du véhicule.
+        modele: Modèle du véhicule.
+        kilometrage: Kilométrage actuel au compteur (>= 0).
+        statut: État courant du véhicule (Enum ``StatutVehicule``).
+    """
+
+    def __init__(
+        self,
+        immatriculation: str,
+        marque: str,
+        modele: str,
+        kilometrage: int = 0,
+        statut: StatutVehicule = StatutVehicule.DISPONIBLE,
+    ) -> None:
+        if not immatriculation or not immatriculation.strip():
+            raise DonneesInvalidesError("L'immatriculation ne peut pas être vide.")
+        if not marque or not marque.strip():
+            raise DonneesInvalidesError("La marque ne peut pas être vide.")
+        if not modele or not modele.strip():
+            raise DonneesInvalidesError("Le modèle ne peut pas être vide.")
+        if kilometrage < 0:
+            raise DonneesInvalidesError("Le kilométrage ne peut pas être négatif.")
+
+        self._immatriculation = immatriculation.strip().upper()
+        self._marque = marque.strip()
+        self._modele = modele.strip()
+        self._kilometrage = kilometrage
+        self._statut = statut
+        self._historique_entretiens: List[Entretien] = []
+
+        logger.info(
+            "Véhicule créé: %s %s %s (%s)",
+            self.__class__.__name__,
+            self._immatriculation,
+            self._modele,
+            self._statut.value,
+        )
+
+    # ------------------------------------------------------------------
+    # Propriétés (encapsulation)
+    # ------------------------------------------------------------------
+    @property
+    def immatriculation(self) -> str:
+        return self._immatriculation
+
+    @property
+    def marque(self) -> str:
+        return self._marque
+
+    @property
+    def modele(self) -> str:
+        return self._modele
+
+    @property
+    def kilometrage(self) -> int:
+        return self._kilometrage
+
+    @kilometrage.setter
+    def kilometrage(self, valeur: int) -> None:
+        if valeur < self._kilometrage:
+            raise DonneesInvalidesError(
+                f"Le kilométrage ne peut pas diminuer ({self._kilometrage} -> {valeur})."
+            )
+        self._kilometrage = valeur
+
+    @property
+    def statut(self) -> StatutVehicule:
+        return self._statut
+
+    @statut.setter
+    def statut(self, valeur: StatutVehicule) -> None:
+        if not isinstance(valeur, StatutVehicule):
+            raise DonneesInvalidesError("Le statut doit être une valeur de StatutVehicule.")
+        ancien = self._statut
+        self._statut = valeur
+        logger.info(
+            "Statut changé pour %s: %s -> %s", self._immatriculation, ancien.value, valeur.value
+        )
+
+    @property
+    def historique_entretiens(self) -> Tuple[Entretien, ...]:
+        """Vue en lecture seule de l'historique d'entretiens (composition)."""
+        return tuple(self._historique_entretiens)
+
+    # ------------------------------------------------------------------
+    # Contrat abstrait
+    # ------------------------------------------------------------------
+    @abstractmethod
+    def calculer_tarif_jour(self) -> float:
+        """Retourne le tarif journalier de base du véhicule (avant remise/
+        majoration liée à la catégorie du client, appliquée en couche service)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def necessite_entretien(self) -> bool:
+        """Indique si le véhicule doit passer par un entretien (seuil
+        kilométrique ou temporel dépassé depuis le dernier entretien)."""
+        raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Composition : gestion de l'historique d'entretiens
+    # ------------------------------------------------------------------
+    def ajouter_entretien(self, entretien: Entretien) -> None:
+        """Ajoute un entretien à l'historique du véhicule (composition).
+
+        Le véhicule est seul responsable de la création/possession de ses
+        objets ``Entretien`` : c'est pourquoi cette méthode est le point
+        d'entrée unique pour enrichir l'historique.
+        """
+        if not isinstance(entretien, Entretien):
+            raise DonneesInvalidesError("L'objet fourni n'est pas un Entretien valide.")
+        self._historique_entretiens.append(entretien)
+        logger.info(
+            "Entretien %s ajouté au véhicule %s", entretien.id_entretien, self._immatriculation
+        )
+
+    def dernier_entretien(self) -> Entretien | None:
+        """Retourne le dernier entretien effectué (par date), ou None."""
+        if not self._historique_entretiens:
+            return None
+        return max(self._historique_entretiens, key=lambda e: e.date_entretien)
+
+    # ------------------------------------------------------------------
+    # Sérialisation
+    # ------------------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        """Sérialise les attributs communs. Les sous-classes complètent ce
+        dictionnaire avec leurs attributs spécifiques (voir chaque sous-classe)."""
+        return {
+            "immatriculation": self._immatriculation,
+            "marque": self._marque,
+            "modele": self._modele,
+            "kilometrage": self._kilometrage,
+            "statut": self._statut.value,
+            "historique_entretiens": [e.to_dict() for e in self._historique_entretiens],
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"{self.__class__.__name__}(immatriculation={self._immatriculation!r}, "
+            f"modele={self._modele!r}, statut={self._statut.value!r})"
+        )
+
+"""Modèle ``Client``."""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict
+
+from src.enums import CategorieClient
+from src.exceptions import DonneesInvalidesError
+
+logger = logging.getLogger(__name__)
+
+_EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@dataclass
+class Client:
+    """Un client de la société de location.
+
+    Attributes:
+        id_client: Identifiant unique du client.
+        nom: Nom de famille.
+        prenom: Prénom.
+        categorie: Catégorie tarifaire (Enum ``CategorieClient``).
+        email: Adresse email (validée par expression régulière simple).
+        telephone: Numéro de téléphone (optionnel).
+    """
+
+    id_client: str
+    nom: str
+    prenom: str
+    categorie: CategorieClient
+    email: str
+    telephone: str = field(default="")
+
+    def __post_init__(self) -> None:
+        if not self.id_client:
+            raise DonneesInvalidesError("id_client ne peut pas être vide.")
+        if not self.nom or not self.nom.strip():
+            raise DonneesInvalidesError("Le nom du client ne peut pas être vide.")
+        if not self.prenom or not self.prenom.strip():
+            raise DonneesInvalidesError("Le prénom du client ne peut pas être vide.")
+        if not _EMAIL_REGEX.match(self.email):
+            raise DonneesInvalidesError(f"Adresse email invalide: {self.email!r}")
+        logger.debug("Client créé: %s %s (%s)", self.prenom, self.nom, self.categorie.value)
+
+    @property
+    def nom_complet(self) -> str:
+        return f"{self.prenom} {self.nom}"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id_client": self.id_client,
+            "nom": self.nom,
+            "prenom": self.prenom,
+            "categorie": self.categorie.value,
+            "email": self.email,
+            "telephone": self.telephone,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Client":
+        return cls(
+            id_client=data["id_client"],
+            nom=data["nom"],
+            prenom=data["prenom"],
+            categorie=CategorieClient(data["categorie"]),
+            email=data["email"],
+            telephone=data.get("telephone", ""),
+        )
+
+"""Modèle ``Entretien``.
+
+Un ``Entretien`` représente une intervention de maintenance effectuée sur un
+véhicule (vidange, révision, réparation, contrôle technique...).
+
+Relation de composition : un ``Entretien`` n'a pas de sens ni d'existence en
+dehors du véhicule qui l'a subi. Il est créé et détruit avec son véhicule
+propriétaire (voir ``VehiculeBase.ajouter_entretien``), ce qui distingue
+cette relation de l'agrégation ``Flotte`` <-> ``VehiculeBase``.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, Dict
+
+from src.enums import TypeEntretien
+from src.exceptions import DonneesInvalidesError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Entretien:
+    """Une intervention d'entretien datée et chiffrée.
+
+    Attributes:
+        id_entretien: Identifiant unique de l'intervention.
+        type_entretien: Nature de l'intervention (Enum ``TypeEntretien``).
+        date_entretien: Date à laquelle l'intervention a eu lieu.
+        kilometrage: Kilométrage du véhicule au moment de l'intervention.
+        cout: Coût de l'intervention en francs CFA (>= 0).
+        description: Détail libre de l'intervention.
+    """
+
+    id_entretien: str
+    type_entretien: TypeEntretien
+    date_entretien: date
+    kilometrage: int
+    cout: float
+    description: str = field(default="")
+
+    def __post_init__(self) -> None:
+        if not self.id_entretien:
+            raise DonneesInvalidesError("id_entretien ne peut pas être vide.")
+        if self.kilometrage < 0:
+            raise DonneesInvalidesError("Le kilométrage ne peut pas être négatif.")
+        if self.cout < 0:
+            raise DonneesInvalidesError("Le coût d'un entretien ne peut pas être négatif.")
+        logger.debug("Entretien créé: %s (%s)", self.id_entretien, self.type_entretien.value)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Sérialise l'entretien pour l'export JSON."""
+        return {
+            "id_entretien": self.id_entretien,
+            "type_entretien": self.type_entretien.value,
+            "date_entretien": self.date_entretien.isoformat(),
+            "kilometrage": self.kilometrage,
+            "cout": self.cout,
+            "description": self.description,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Entretien":
+        """Reconstruit un ``Entretien`` à partir d'un dictionnaire JSON."""
+        return cls(
+            id_entretien=data["id_entretien"],
+            type_entretien=TypeEntretien(data["type_entretien"]),
+            date_entretien=date.fromisoformat(data["date_entretien"]),
+            kilometrage=int(data["kilometrage"]),
+            cout=float(data["cout"]),
+            description=data.get("description", ""),
+        )
+
+"""Sous-classe concrète ``Voiture``."""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+from typing import Any, Dict
+
+from src.enums import StatutVehicule, TypeVehicule
+from src.exceptions import DonneesInvalidesError
+from src.models.vehicule import VehiculeBase
+
+logger = logging.getLogger(__name__)
+
+TARIF_BASE_VOITURE = 20000.0  # FCFA / jour
+SEUIL_KM_ENTRETIEN = 10000  # km parcourus depuis le dernier entretien
+SEUIL_JOURS_ENTRETIEN = 180  # jours depuis le dernier entretien
+
+
+class Voiture(VehiculeBase):
+    """Véhicule de tourisme classique.
+
+    Attributes:
+        nb_places: Nombre de places assises (>= 2).
+        type_carburant: Type de carburant ("essence", "diesel", "electrique"...).
+        climatisation: Présence ou non de la climatisation (influence le tarif).
+    """
+
+    def __init__(
+        self,
+        immatriculation: str,
+        marque: str,
+        modele: str,
+        nb_places: int,
+        type_carburant: str,
+        climatisation: bool = True,
+        kilometrage: int = 0,
+        statut: StatutVehicule = StatutVehicule.DISPONIBLE,
+    ) -> None:
+        super().__init__(immatriculation, marque, modele, kilometrage, statut)
+        if nb_places < 2:
+            raise DonneesInvalidesError("Une voiture doit avoir au moins 2 places.")
+        if not type_carburant or not type_carburant.strip():
+            raise DonneesInvalidesError("Le type de carburant ne peut pas être vide.")
+        self._nb_places = nb_places
+        self._type_carburant = type_carburant.strip().lower()
+        self._climatisation = climatisation
+
+    @property
+    def nb_places(self) -> int:
+        return self._nb_places
+
+    @property
+    def type_carburant(self) -> str:
+        return self._type_carburant
+
+    @property
+    def climatisation(self) -> bool:
+        return self._climatisation
+
+    def calculer_tarif_jour(self) -> float:
+        tarif = TARIF_BASE_VOITURE
+        if self._nb_places >= 7:
+            tarif *= 1.3  # monospace / familiale
+        if self._climatisation:
+            tarif += 2000.0
+        return round(tarif, 2)
+
+    def necessite_entretien(self) -> bool:
+        dernier = self.dernier_entretien()
+        if dernier is None:
+            return self.kilometrage >= SEUIL_KM_ENTRETIEN
+        km_depuis = self.kilometrage - dernier.kilometrage
+        jours_depuis = (date.today() - dernier.date_entretien).days
+        return km_depuis >= SEUIL_KM_ENTRETIEN or jours_depuis >= SEUIL_JOURS_ENTRETIEN
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = super().to_dict()
+        data.update(
+            {
+                "type": TypeVehicule.VOITURE.value,
+                "nb_places": self._nb_places,
+                "type_carburant": self._type_carburant,
+                "climatisation": self._climatisation,
+            }
+        )
+        return data
+
+"""Modèle ``Flotte``.
+
+Relation d'agrégation : la ``Flotte`` contient une liste de ``VehiculeBase``
+créés indépendamment (en dehors d'elle) puis ajoutés via
+``ajouter_vehicule``. Un véhicule peut exister avant d'être rattaché à une
+flotte, et sa durée de vie n'est pas liée à celle de la flotte -- à la
+différence de la composition ``VehiculeBase`` <-> ``Entretien``.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Dict, Iterator, List
+
+from src.exceptions import DonneesInvalidesError, VehiculeInexistantError
+from src.models.vehicule import VehiculeBase
+
+logger = logging.getLogger(__name__)
+
+
+class Flotte:
+    """Conteneur agrégeant les véhicules d'une société de location.
+
+    Attributes:
+        nom: Nom de la flotte / de l'agence.
+    """
+
+    def __init__(self, nom: str) -> None:
+        if not nom or not nom.strip():
+            raise DonneesInvalidesError("Le nom de la flotte ne peut pas être vide.")
+        self._nom = nom.strip()
+        self._vehicules: Dict[str, VehiculeBase] = {}
+
+    @property
+    def nom(self) -> str:
+        return self._nom
+
+    def ajouter_vehicule(self, vehicule: VehiculeBase) -> None:
+        """Rattache un véhicule existant à la flotte (agrégation)."""
+        if not isinstance(vehicule, VehiculeBase):
+            raise DonneesInvalidesError("L'objet fourni n'est pas un VehiculeBase valide.")
+        if vehicule.immatriculation in self._vehicules:
+            raise DonneesInvalidesError(
+                f"Un véhicule avec l'immatriculation {vehicule.immatriculation!r} existe déjà."
+            )
+        self._vehicules[vehicule.immatriculation] = vehicule
+        logger.info("Véhicule %s ajouté à la flotte %s", vehicule.immatriculation, self._nom)
+
+    def retirer_vehicule(self, immatriculation: str) -> None:
+        """Détache un véhicule de la flotte (le véhicule continue d'exister)."""
+        if immatriculation not in self._vehicules:
+            raise VehiculeInexistantError(f"Véhicule {immatriculation!r} introuvable.")
+        del self._vehicules[immatriculation]
+        logger.info("Véhicule %s retiré de la flotte %s", immatriculation, self._nom)
+
+    def obtenir_vehicule(self, immatriculation: str) -> VehiculeBase:
+        try:
+            return self._vehicules[immatriculation.strip().upper()]
+        except KeyError as exc:
+            raise VehiculeInexistantError(f"Véhicule {immatriculation!r} introuvable.") from exc
+
+    def vehicules_disponibles(self) -> List[VehiculeBase]:
+        """Retourne les véhicules actuellement au statut DISPONIBLE."""
+        from src.enums import StatutVehicule  # import local pour éviter un cycle
+
+        return [v for v in self._vehicules.values() if v.statut == StatutVehicule.DISPONIBLE]
+
+    def vehicules_necessitant_entretien(self) -> List[VehiculeBase]:
+        """Retourne les véhicules dont ``necessite_entretien()`` est vrai."""
+        return [v for v in self._vehicules.values() if v.necessite_entretien()]
+
+    def rapport_par_type(self) -> Dict[str, int]:
+        """Compte le nombre de véhicules par type concret (Voiture, Utilitaire, Moto)."""
+        compte: Dict[str, int] = {}
+        for v in self._vehicules.values():
+            cle = v.__class__.__name__
+            compte[cle] = compte.get(cle, 0) + 1
+        return compte
+
+    def __iter__(self) -> Iterator[VehiculeBase]:
+        return iter(self._vehicules.values())
+
+    def __len__(self) -> int:
+        return len(self._vehicules)
+
+    def __repr__(self) -> str:
+        return f"Flotte(nom={self._nom!r}, nb_vehicules={len(self._vehicules)})"
+
+"""Modèle ``Location`` (contrat de location).
+
+Une ``Location`` référence un ``VehiculeBase`` et un ``Client`` créés de
+façon indépendante ailleurs dans l'application (agrégation par référence) :
+elle ne possède ni ne crée ces objets, elle les associe le temps du contrat.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+from typing import Any, Dict, Optional
+
+from src.enums import CategorieClient, StatutLocation
+from src.exceptions import DonneesInvalidesError, LocationEtatInvalideError
+from src.models.client import Client
+from src.models.vehicule import VehiculeBase
+
+logger = logging.getLogger(__name__)
+
+TAUX_PENALITE_JOUR = 0.5  # 50% du tarif journalier, par jour de retard
+
+MULTIPLICATEUR_CATEGORIE = {
+    CategorieClient.PARTICULIER: 1.0,
+    CategorieClient.ENTREPRISE: 0.9,  # remise volume / fidélité
+    CategorieClient.EVENEMENTIEL: 1.2,  # majoration courte durée / forte demande
+}
+
+
+class Location:
+    """Contrat de location d'un véhicule par un client sur une période.
+
+    Attributes:
+        id_location: Identifiant unique du contrat.
+        vehicule: Véhicule loué (référence, agrégation).
+        client: Client locataire (référence, agrégation).
+        date_debut_prevue: Date de début prévue de la location.
+        date_fin_prevue: Date de fin prévue de la location.
+    """
+
+    def __init__(
+        self,
+        id_location: str,
+        vehicule: VehiculeBase,
+        client: Client,
+        date_debut_prevue: date,
+        date_fin_prevue: date,
+    ) -> None:
+        if not id_location:
+            raise DonneesInvalidesError("id_location ne peut pas être vide.")
+        if date_fin_prevue <= date_debut_prevue:
+            raise DonneesInvalidesError(
+                "La date de fin prévue doit être postérieure à la date de début."
+            )
+
+        self._id_location = id_location
+        self._vehicule = vehicule
+        self._client = client
+        self._date_debut_prevue = date_debut_prevue
+        self._date_fin_prevue = date_fin_prevue
+        self._statut = StatutLocation.RESERVEE
+        self._date_depart_reel: Optional[date] = None
+        self._date_retour_reel: Optional[date] = None
+        self._kilometrage_depart: Optional[int] = None
+        self._kilometrage_retour: Optional[int] = None
+        self._montant_total: Optional[float] = None
+        self._penalite: float = 0.0
+
+        logger.info(
+            "Location %s créée: %s pour %s du %s au %s",
+            id_location,
+            vehicule.immatriculation,
+            client.nom_complet,
+            date_debut_prevue,
+            date_fin_prevue,
+        )
+
+    # ------------------------------------------------------------------
+    # Propriétés
+    # ------------------------------------------------------------------
+    @property
+    def id_location(self) -> str:
+        return self._id_location
+
+    @property
+    def vehicule(self) -> VehiculeBase:
+        return self._vehicule
+
+    @property
+    def client(self) -> Client:
+        return self._client
+
+    @property
+    def date_debut_prevue(self) -> date:
+        return self._date_debut_prevue
+
+    @property
+    def date_fin_prevue(self) -> date:
+        return self._date_fin_prevue
+
+    @property
+    def statut(self) -> StatutLocation:
+        return self._statut
+
+    @property
+    def montant_total(self) -> Optional[float]:
+        return self._montant_total
+
+    @property
+    def penalite(self) -> float:
+        return self._penalite
+
+    @property
+    def date_retour_reel(self) -> Optional[date]:
+        return self._date_retour_reel
+
+    # ------------------------------------------------------------------
+    # Cycle de vie du contrat
+    # ------------------------------------------------------------------
+    def demarrer(self, kilometrage_depart: int, date_depart_reel: Optional[date] = None) -> None:
+        """Marque le départ effectif du véhicule (retrait par le client)."""
+        if self._statut != StatutLocation.RESERVEE:
+            raise LocationEtatInvalideError(
+                f"Impossible de démarrer la location {self._id_location}: statut actuel "
+                f"{self._statut.value!r} (attendu 'reservee')."
+            )
+        if kilometrage_depart < self._vehicule.kilometrage:
+            raise DonneesInvalidesError(
+                "Le kilométrage de départ ne peut pas être inférieur au kilométrage "
+                "actuel du véhicule."
+            )
+        self._kilometrage_depart = kilometrage_depart
+        self._date_depart_reel = date_depart_reel or date.today()
+        self._statut = StatutLocation.EN_COURS
+        logger.info("Location %s démarrée (km=%d)", self._id_location, kilometrage_depart)
+
+    def cloturer(self, kilometrage_retour: int, date_retour_reel: Optional[date] = None) -> float:
+        """Clôture la location : calcule le montant total et l'éventuelle
+        pénalité de retard, puis retourne le montant total dû (location + pénalité).
+        """
+        if self._statut != StatutLocation.EN_COURS:
+            raise LocationEtatInvalideError(
+                f"Impossible de clôturer la location {self._id_location}: statut actuel "
+                f"{self._statut.value!r} (attendu 'en_cours')."
+            )
+        if self._kilometrage_depart is None or self._date_depart_reel is None:
+            raise LocationEtatInvalideError(
+                "Location non démarrée correctement : kilométrage/date de départ manquants."
+            )
+        if kilometrage_retour < self._kilometrage_depart:
+            raise DonneesInvalidesError(
+                "Le kilométrage de retour ne peut pas être inférieur au kilométrage de départ."
+            )
+
+        self._date_retour_reel = date_retour_reel or date.today()
+        self._kilometrage_retour = kilometrage_retour
+
+        nb_jours = max((self._date_retour_reel - self._date_depart_reel).days, 1)
+        multiplicateur = MULTIPLICATEUR_CATEGORIE[self._client.categorie]
+        tarif_jour = self._vehicule.calculer_tarif_jour()
+        self._montant_total = round(tarif_jour * nb_jours * multiplicateur, 2)
+
+        jours_retard = (self._date_retour_reel - self._date_fin_prevue).days
+        if jours_retard > 0:
+            self._penalite = round(tarif_jour * jours_retard * TAUX_PENALITE_JOUR, 2)
+            logger.warning(
+                "Retour tardif pour la location %s: %d jour(s) de retard, pénalité=%.2f",
+                self._id_location,
+                jours_retard,
+                self._penalite,
+            )
+        else:
+            self._penalite = 0.0
+
+        self._vehicule.kilometrage = kilometrage_retour
+        self._statut = StatutLocation.CLOTUREE
+
+        logger.info(
+            "Location %s clôturée: montant=%.2f, pénalité=%.2f",
+            self._id_location,
+            self._montant_total,
+            self._penalite,
+        )
+        return self._montant_total + self._penalite
+
+    def annuler(self) -> None:
+        """Annule une location qui n'a pas encore démarré."""
+        if self._statut != StatutLocation.RESERVEE:
+            raise LocationEtatInvalideError(
+                f"Seule une location 'reservee' peut être annulée (statut actuel: "
+                f"{self._statut.value!r})."
+            )
+        self._statut = StatutLocation.ANNULEE
+        logger.info("Location %s annulée", self._id_location)
+
+    def chevauche(self, debut: date, fin: date) -> bool:
+        """Indique si cette location, tant qu'elle occupe encore le véhicule
+        (réservée ou en cours), chevauche la période [debut, fin]. Une
+        location annulée ou déjà clôturée ne bloque plus le véhicule."""
+        if self._statut not in (StatutLocation.RESERVEE, StatutLocation.EN_COURS):
+            return False
+        return self._date_debut_prevue <= fin and self._date_fin_prevue >= debut
+
+    # ------------------------------------------------------------------
+    # Sérialisation (pour export CSV notamment)
+    # ------------------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id_location": self._id_location,
+            "immatriculation": self._vehicule.immatriculation,
+            "id_client": self._client.id_client,
+            "client": self._client.nom_complet,
+            "date_debut_prevue": self._date_debut_prevue.isoformat(),
+            "date_fin_prevue": self._date_fin_prevue.isoformat(),
+            "date_retour_reel": (
+                self._date_retour_reel.isoformat() if self._date_retour_reel else ""
+            ),
+            "statut": self._statut.value,
+            "montant_total": self._montant_total if self._montant_total is not None else "",
+            "penalite": self._penalite,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"Location(id={self._id_location!r}, vehicule={self._vehicule.immatriculation!r}, "
+            f"client={self._client.id_client!r}, statut={self._statut.value!r})"
+        )
+
+"""Sous-classe concrète ``Utilitaire``."""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+from typing import Any, Dict
+
+from src.enums import StatutVehicule, TypeVehicule
+from src.exceptions import DonneesInvalidesError
+from src.models.vehicule import VehiculeBase
+
+logger = logging.getLogger(__name__)
+
+TARIF_BASE_UTILITAIRE = 35000.0  # FCFA / jour
+SEUIL_KM_ENTRETIEN = 8000  # usage intensif -> seuil plus bas que la voiture
+SEUIL_JOURS_ENTRETIEN = 120
+
+
+class Utilitaire(VehiculeBase):
+    """Véhicule utilitaire (transport de marchandises).
+
+    Attributes:
+        charge_utile_kg: Charge utile maximale transportable, en kg (> 0).
+        volume_m3: Volume de chargement en m³ (> 0).
+        hayon_elevateur: Présence d'un hayon élévateur (majore le tarif).
+    """
+
+    def __init__(
+        self,
+        immatriculation: str,
+        marque: str,
+        modele: str,
+        charge_utile_kg: float,
+        volume_m3: float,
+        hayon_elevateur: bool = False,
+        kilometrage: int = 0,
+        statut: StatutVehicule = StatutVehicule.DISPONIBLE,
+    ) -> None:
+        super().__init__(immatriculation, marque, modele, kilometrage, statut)
+        if charge_utile_kg <= 0:
+            raise DonneesInvalidesError("La charge utile doit être strictement positive.")
+        if volume_m3 <= 0:
+            raise DonneesInvalidesError("Le volume de chargement doit être strictement positif.")
+        self._charge_utile_kg = charge_utile_kg
+        self._volume_m3 = volume_m3
+        self._hayon_elevateur = hayon_elevateur
+
+    @property
+    def charge_utile_kg(self) -> float:
+        return self._charge_utile_kg
+
+    @property
+    def volume_m3(self) -> float:
+        return self._volume_m3
+
+    @property
+    def hayon_elevateur(self) -> bool:
+        return self._hayon_elevateur
+
+    def calculer_tarif_jour(self) -> float:
+        tarif = TARIF_BASE_UTILITAIRE + (self._charge_utile_kg / 1000.0) * 1500.0
+        if self._hayon_elevateur:
+            tarif += 3000.0
+        return round(tarif, 2)
+
+    def necessite_entretien(self) -> bool:
+        dernier = self.dernier_entretien()
+        if dernier is None:
+            return self.kilometrage >= SEUIL_KM_ENTRETIEN
+        km_depuis = self.kilometrage - dernier.kilometrage
+        jours_depuis = (date.today() - dernier.date_entretien).days
+        return km_depuis >= SEUIL_KM_ENTRETIEN or jours_depuis >= SEUIL_JOURS_ENTRETIEN
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = super().to_dict()
+        data.update(
+            {
+                "type": TypeVehicule.UTILITAIRE.value,
+                "charge_utile_kg": self._charge_utile_kg,
+                "volume_m3": self._volume_m3,
+                "hayon_elevateur": self._hayon_elevateur,
+            }
+        )
+        return data
+
+"""Sous-classe concrète ``Moto``."""
+
+from __future__ import annotations
+
+import logging
+from datetime import date
+from typing import Any, Dict
+
+from src.enums import StatutVehicule, TypeVehicule
+from src.exceptions import DonneesInvalidesError
+from src.models.vehicule import VehiculeBase
+
+logger = logging.getLogger(__name__)
+
+TARIF_BASE_MOTO = 8000.0  # FCFA / jour
+SEUIL_KM_ENTRETIEN = 5000
+SEUIL_JOURS_ENTRETIEN = 90
+
+
+class Moto(VehiculeBase):
+    """Motocyclette.
+
+    Attributes:
+        cylindree_cm3: Cylindrée en cm³ (> 0).
+        necessite_permis_a: Indique si le permis moto (A) est requis.
+    """
+
+    def __init__(
+        self,
+        immatriculation: str,
+        marque: str,
+        modele: str,
+        cylindree_cm3: int,
+        necessite_permis_a: bool = True,
+        kilometrage: int = 0,
+        statut: StatutVehicule = StatutVehicule.DISPONIBLE,
+    ) -> None:
+        super().__init__(immatriculation, marque, modele, kilometrage, statut)
+        if cylindree_cm3 <= 0:
+            raise DonneesInvalidesError("La cylindrée doit être strictement positive.")
+        self._cylindree_cm3 = cylindree_cm3
+        self._necessite_permis_a = necessite_permis_a
+
+    @property
+    def cylindree_cm3(self) -> int:
+        return self._cylindree_cm3
+
+    @property
+    def necessite_permis_a(self) -> bool:
+        return self._necessite_permis_a
+
+    def calculer_tarif_jour(self) -> float:
+        tarif = TARIF_BASE_MOTO
+        if self._cylindree_cm3 > 500:
+            tarif *= 1.5
+        return round(tarif, 2)
+
+    def necessite_entretien(self) -> bool:
+        dernier = self.dernier_entretien()
+        if dernier is None:
+            return self.kilometrage >= SEUIL_KM_ENTRETIEN
+        km_depuis = self.kilometrage - dernier.kilometrage
+        jours_depuis = (date.today() - dernier.date_entretien).days
+        return km_depuis >= SEUIL_KM_ENTRETIEN or jours_depuis >= SEUIL_JOURS_ENTRETIEN
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = super().to_dict()
+        data.update(
+            {
+                "type": TypeVehicule.MOTO.value,
+                "cylindree_cm3": self._cylindree_cm3,
+                "necessite_permis_a": self._necessite_permis_a,
+            }
+        )
+        return data

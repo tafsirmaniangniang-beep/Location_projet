@@ -154,6 +154,5 @@ développement classique (disque local), ce contournement est inoffensif.
 
 ## 7. Auteurs
 
-Attoumane Baidhoine
-Mouhamed Ndione
-Tafsir M Niang
+Voir [CONTRIBUTIONS.md](CONTRIBUTIONS.md) pour la répartition détaillée du
+travail entre les membres du groupe.

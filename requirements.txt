@@ -1,0 +1,8 @@
+# Aucune dépendance externe obligatoire : le projet repose uniquement
+# sur la bibliothèque standard de Python (>= 3.10) :
+#   - dataclasses, enum, abc, typing
+#   - json, csv, sqlite3
+#   - logging, datetime, pathlib
+#
+# Dépendances de développement (tests) :
+pytest>=7.4.0

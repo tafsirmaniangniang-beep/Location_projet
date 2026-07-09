@@ -1,0 +1,108 @@
+{
+  "nom_flotte": "Agence Dakar Centre",
+  "vehicules": [
+    {
+      "immatriculation": "DK-1234-AA",
+      "marque": "Toyota",
+      "modele": "Corolla",
+      "kilometrage": 15450,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "voiture",
+      "nb_places": 5,
+      "type_carburant": "essence",
+      "climatisation": true
+    },
+    {
+      "immatriculation": "DK-2345-AB",
+      "marque": "Hyundai",
+      "modele": "i10",
+      "kilometrage": 42000,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "voiture",
+      "nb_places": 4,
+      "type_carburant": "essence",
+      "climatisation": true
+    },
+    {
+      "immatriculation": "DK-3456-AC",
+      "marque": "Toyota",
+      "modele": "Sienna",
+      "kilometrage": 8000,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "voiture",
+      "nb_places": 7,
+      "type_carburant": "diesel",
+      "climatisation": true
+    },
+    {
+      "immatriculation": "DK-4567-AD",
+      "marque": "Kia",
+      "modele": "Picanto",
+      "kilometrage": 120000,
+      "statut": "disponible",
+      "historique_entretiens": [
+        {
+          "id_entretien": "ENT-0001",
+          "type_entretien": "revision",
+          "date_entretien": "2026-07-08",
+          "kilometrage": 120000,
+          "cout": 45000.0,
+          "description": "Révision complète 120 000 km"
+        }
+      ],
+      "type": "voiture",
+      "nb_places": 4,
+      "type_carburant": "essence",
+      "climatisation": false
+    },
+    {
+      "immatriculation": "DK-5678-AE",
+      "marque": "Renault",
+      "modele": "Master",
+      "kilometrage": 31200,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "utilitaire",
+      "charge_utile_kg": 1200,
+      "volume_m3": 10.0,
+      "hayon_elevateur": false
+    },
+    {
+      "immatriculation": "DK-6789-AF",
+      "marque": "Peugeot",
+      "modele": "Boxer",
+      "kilometrage": 95000,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "utilitaire",
+      "charge_utile_kg": 1500,
+      "volume_m3": 13.0,
+      "hayon_elevateur": true
+    },
+    {
+      "immatriculation": "DK-7890-AG",
+      "marque": "Yamaha",
+      "modele": "XTZ125",
+      "kilometrage": 4080,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "moto",
+      "cylindree_cm3": 125,
+      "necessite_permis_a": false
+    },
+    {
+      "immatriculation": "DK-8901-AH",
+      "marque": "Honda",
+      "modele": "CB500",
+      "kilometrage": 52000,
+      "statut": "disponible",
+      "historique_entretiens": [],
+      "type": "moto",
+      "cylindree_cm3": 500,
+      "necessite_permis_a": true
+    }
+  ]
+}

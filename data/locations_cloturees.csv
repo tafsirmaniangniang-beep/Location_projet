@@ -1,0 +1,4 @@
+id_location,immatriculation,id_client,client,date_debut_prevue,date_fin_prevue,date_retour_reel,statut,montant_total,penalite
+LOC-0001,DK-1234-AA,CLI-001,Awa Diop,2026-07-08,2026-07-11,2026-07-11,cloturee,66000.0,0.0
+LOC-0002,DK-5678-AE,CLI-002,Moussa Ndiaye,2026-06-28,2026-07-03,2026-07-06,cloturee,33120.0,55200.0
+LOC-0003,DK-7890-AG,CLI-003,Aïcha Fall,2026-07-08,2026-07-09,2026-07-09,cloturee,9600.0,0.0
